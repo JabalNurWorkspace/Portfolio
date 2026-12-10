@@ -512,6 +512,10 @@
             <div class="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
                 <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
                 <span>Kontrol Pemilik</span>
+                <span id="cloud-status-pill" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold">
+                    <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                    <span>Menghubungkan...</span>
+                </span>
                 <span id="admin-inbox-badge" class="hidden px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold">0</span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
@@ -635,7 +639,7 @@
                 <button type="button" data-admin-tab="projects" class="admin-tab-btn shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all">Proyek &amp; File</button>
                 <button type="button" data-admin-tab="experience" class="admin-tab-btn shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all">Pengalaman</button>
                 <button type="button" data-admin-tab="inbox" class="admin-tab-btn shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all">Kotak Masuk</button>
-                <button type="button" data-admin-tab="security" class="admin-tab-btn shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all">Keamanan OTP</button>
+                <button type="button" data-admin-tab="security" class="admin-tab-btn shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all">Cloud &amp; OTP</button>
             </div>
 
             <!-- Isi Tab Admin -->
@@ -677,6 +681,45 @@
     <!-- LOGIKA APLIKASI UTAMA (Modular, Aman & Lengkap)           -->
     <!-- ========================================================= -->
     <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js";
+        import { getAnalytics } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-analytics.js";
+        import {
+            getFirestore,
+            doc,
+            setDoc,
+            deleteDoc,
+            collection,
+            onSnapshot,
+            getDoc,
+            getDocs,
+            writeBatch
+        } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js";
+
+        // Konfigurasi Firebase Proyek Portfolio Jabal Nur
+        const firebaseConfig = {
+            apiKey: "AIzaSyBd6ZRHwjLxkD9wFd4AydfZ0sHRux4C-98",
+            authDomain: "portfolio-jabalnur.firebaseapp.com",
+            projectId: "portfolio-jabalnur",
+            storageBucket: "portfolio-jabalnur.firebasestorage.app",
+            messagingSenderId: "327851795675",
+            appId: "1:327851795675:web:0e6a727d5017ac485bd8fe",
+            measurementId: "G-H2B8G7GSY6"
+        };
+
+        let firebaseApp = null;
+        let db = null;
+        try {
+            firebaseApp = initializeApp(firebaseConfig);
+            db = getFirestore(firebaseApp);
+            try {
+                getAnalytics(firebaseApp);
+            } catch (analyticsErr) {
+                console.info('Firebase Analytics dilewati pada lingkungan ini.');
+            }
+        } catch (fbInitErr) {
+            console.error('Gagal menginisialisasi Firebase:', fbInitErr);
+        }
+
         // -----------------------------------------------------------
         // 1. KONSTANTA & DATA CONTOH FILE TEKNIS (3D STL, GERBER, SCH)
         // -----------------------------------------------------------
@@ -1125,6 +1168,14 @@ M02*`;
         let pendingProjectSlug = null;
         let activeProjectDetailId = null;
 
+        // State Koneksi & Sinkronisasi Firebase Cloud Firestore
+        let cloudState = {
+            status: 'connecting', // 'connecting' | 'connected' | 'empty' | 'error'
+            hasConfig: false,
+            projectCount: 0,
+            lastError: ''
+        };
+
         // State OTP Sementara
         let currentOtpState = {
             code: '',
@@ -1266,6 +1317,7 @@ M02*`;
             } catch (err) {
                 showToast('Penyimpanan lokal penuh. Gunakan gambar/file yang lebih kecil atau tautan URL.', 'error');
             }
+            saveConfigToCloud();
         }
 
         function saveProjectsList() {
@@ -1280,6 +1332,309 @@ M02*`;
             try {
                 localStorage.setItem(STORAGE_KEY_MESSAGES, JSON.stringify(messagesList));
             } catch {}
+        }
+
+        // -----------------------------------------------------------
+        // 4B. SINKRONISASI CLOUD FIRESTORE (REAL-TIME & PERLINDUNGAN LOKAL)
+        // -----------------------------------------------------------
+        function estimateDocBytes(obj) {
+            try {
+                return new Blob([JSON.stringify(obj)]).size;
+            } catch {
+                return 0;
+            }
+        }
+
+        function handleFirestoreError(err, actionLabel = 'menyimpan ke Cloud') {
+            console.error(`Firestore error (${actionLabel}):`, err);
+            const code = err?.code || '';
+            cloudState.status = 'error';
+            if (code === 'permission-denied') {
+                cloudState.lastError = 'Akses Firestore ditolak (permission-denied). Perbarui Firestore Rules di Firebase Console.';
+                showToast('Izin Firestore ditolak! Buka Panel Kelola → Cloud & OTP untuk menyalin Firestore Rules.', 'error');
+            } else {
+                cloudState.lastError = err?.message || 'Gagal terhubung ke Firebase.';
+                showToast(`Gagal ${actionLabel}: ${cloudState.lastError}`, 'error');
+            }
+            updateOwnerUI();
+        }
+
+        async function saveConfigToCloud(silent = false) {
+            if (!db) return false;
+            const payload = { ...portfolioConfig, updatedAt: Date.now() };
+            if (estimateDocBytes(payload) > 950000) {
+                showToast('Ukuran konfigurasi/foto profil terlalu besar (>950KB) untuk Cloud Firestore. Gunakan foto lebih kecil atau URL.', 'error');
+                return false;
+            }
+            try {
+                await setDoc(doc(db, 'portfolio', 'config'), payload, { merge: true });
+                cloudState.status = 'connected';
+                cloudState.hasConfig = true;
+                cloudState.lastError = '';
+                updateOwnerUI();
+                return true;
+            } catch (err) {
+                if (!silent) handleFirestoreError(err, 'menyimpan konfigurasi ke Cloud');
+                return false;
+            }
+        }
+
+        async function saveProjectToCloud(project) {
+            if (!db || !project?.id) return false;
+            if (estimateDocBytes(project) > 950000) {
+                showToast('Ukuran file lampiran proyek melebihi batas 950KB Firestore. Gunakan tautan URL untuk file besar.', 'error');
+                return false;
+            }
+            try {
+                await setDoc(doc(db, 'projects', String(project.id)), { ...project, updatedAt: Date.now() });
+                cloudState.status = 'connected';
+                cloudState.lastError = '';
+                updateOwnerUI();
+                return true;
+            } catch (err) {
+                handleFirestoreError(err, 'menyimpan proyek ke Cloud');
+                return false;
+            }
+        }
+
+        async function deleteProjectFromCloud(projectId) {
+            if (!db || !projectId) return false;
+            try {
+                await deleteDoc(doc(db, 'projects', String(projectId)));
+                return true;
+            } catch (err) {
+                handleFirestoreError(err, 'menghapus proyek dari Cloud');
+                return false;
+            }
+        }
+
+        async function saveMessageToCloud(msg) {
+            if (!db || !msg?.id) return false;
+            try {
+                await setDoc(doc(db, 'messages', String(msg.id)), msg, { merge: true });
+                return true;
+            } catch (err) {
+                console.warn('Gagal menyimpan pesan ke Cloud:', err);
+                return false;
+            }
+        }
+
+        async function deleteMessageFromCloud(msgId) {
+            if (!db || !msgId) return false;
+            try {
+                await deleteDoc(doc(db, 'messages', String(msgId)));
+                return true;
+            } catch (err) {
+                handleFirestoreError(err, 'menghapus pesan dari Cloud');
+                return false;
+            }
+        }
+
+        async function syncAllLocalToCloud() {
+            if (!db) {
+                showToast('Firebase belum terhubung.', 'error');
+                return false;
+            }
+            try {
+                const batch = writeBatch(db);
+                const cfgPayload = { ...portfolioConfig, updatedAt: Date.now() };
+                if (estimateDocBytes(cfgPayload) > 950000) {
+                    showToast('Ukuran data profil/foto melebihi batas 950KB Firestore.', 'error');
+                    return false;
+                }
+                batch.set(doc(db, 'portfolio', 'config'), cfgPayload);
+
+                let skippedLarge = 0;
+                projectsList.forEach(p => {
+                    if (estimateDocBytes(p) <= 950000) {
+                        batch.set(doc(db, 'projects', String(p.id)), { ...p, updatedAt: Date.now() });
+                    } else {
+                        skippedLarge += 1;
+                    }
+                });
+
+                messagesList.forEach(m => {
+                    if (m?.id && estimateDocBytes(m) <= 950000) {
+                        batch.set(doc(db, 'messages', String(m.id)), m);
+                    }
+                });
+
+                await batch.commit();
+                cloudState.status = 'connected';
+                cloudState.hasConfig = true;
+                cloudState.projectCount = projectsList.length - skippedLarge;
+                cloudState.lastError = '';
+                updateOwnerUI();
+                if (skippedLarge > 0) {
+                    showToast(`Data berhasil diunggah, namun ${skippedLarge} proyek dilewati karena lampiran > 950KB.`, 'info');
+                } else {
+                    showToast('Seluruh data browser ini berhasil diunggah & disinkronkan ke Firebase!');
+                }
+                return true;
+            } catch (err) {
+                handleFirestoreError(err, 'mengunggah semua data ke Firebase');
+                return false;
+            }
+        }
+
+        async function pullAllFromCloud() {
+            if (!db) {
+                showToast('Firebase belum terhubung.', 'error');
+                return false;
+            }
+            try {
+                const cfgSnap = await getDoc(doc(db, 'portfolio', 'config'));
+                if (cfgSnap.exists()) {
+                    const data = cfgSnap.data();
+                    portfolioConfig = {
+                        ...structuredClone(DEFAULT_CONFIG),
+                        ...data,
+                        showSkillBars: data.showSkillBars !== false,
+                        showSkillScores: data.showSkillScores !== false,
+                        profile: {
+                            ...DEFAULT_CONFIG.profile,
+                            ...(data.profile || {}),
+                            socials: { ...DEFAULT_CONFIG.profile.socials, ...(data.profile?.socials || {}) }
+                        },
+                        otpSettings: { ...DEFAULT_CONFIG.otpSettings, ...(data.otpSettings || {}) }
+                    };
+                    localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(portfolioConfig));
+                    localStorage.setItem(STORAGE_KEY_OTP_SETTINGS, JSON.stringify(portfolioConfig.otpSettings || {}));
+                    cloudState.hasConfig = true;
+                    cloudState.status = 'connected';
+                } else {
+                    cloudState.hasConfig = false;
+                    cloudState.status = 'empty';
+                }
+
+                const projSnap = await getDocs(collection(db, 'projects'));
+                cloudState.projectCount = projSnap.size;
+                if (!projSnap.empty) {
+                    projectsList = projSnap.docs
+                        .map(d => ({ id: d.id, ...d.data() }))
+                        .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                    saveProjectsList();
+                }
+
+                const msgSnap = await getDocs(collection(db, 'messages'));
+                if (!msgSnap.empty) {
+                    messagesList = msgSnap.docs
+                        .map(d => ({ id: d.id, ...d.data() }))
+                        .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                    saveMessagesList();
+                }
+
+                renderAll();
+                if (activePageTab === 'proyek-detail' && pendingProjectSlug) {
+                    openProjectBySlugRoute(pendingProjectSlug, { updateHash: false });
+                }
+                showToast(cloudState.hasConfig ? 'Data terbaru berhasil ditarik dari Firebase!' : 'Database Firebase masih kosong. Klik Unggah Data Lokal untuk mengisi.');
+                return true;
+            } catch (err) {
+                handleFirestoreError(err, 'menarik data dari Firebase');
+                return false;
+            }
+        }
+
+        function initCloudRealtimeSync() {
+            if (!db) {
+                cloudState.status = 'error';
+                cloudState.lastError = 'SDK Firebase gagal dimuat.';
+                updateOwnerUI();
+                return;
+            }
+
+            // 1. Listener Real-Time Konfigurasi Portfolio (portfolio/config)
+            onSnapshot(
+                doc(db, 'portfolio', 'config'),
+                (snap) => {
+                    if (snap.exists()) {
+                        const data = snap.data();
+                        portfolioConfig = {
+                            ...structuredClone(DEFAULT_CONFIG),
+                            ...data,
+                            showSkillBars: data.showSkillBars !== false,
+                            showSkillScores: data.showSkillScores !== false,
+                            profile: {
+                                ...DEFAULT_CONFIG.profile,
+                                ...(data.profile || {}),
+                                socials: {
+                                    ...DEFAULT_CONFIG.profile.socials,
+                                    ...(data.profile?.socials || {})
+                                }
+                            },
+                            otpSettings: {
+                                ...DEFAULT_CONFIG.otpSettings,
+                                ...(data.otpSettings || {})
+                            }
+                        };
+                        try {
+                            localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(portfolioConfig));
+                            localStorage.setItem(STORAGE_KEY_OTP_SETTINGS, JSON.stringify(portfolioConfig.otpSettings || {}));
+                        } catch {}
+                        cloudState.hasConfig = true;
+                        cloudState.status = 'connected';
+                        cloudState.lastError = '';
+                        renderAll();
+                    } else {
+                        // Database masih kosong: pertahankan data lokal browser pengguna tanpa menimpanya
+                        cloudState.hasConfig = false;
+                        cloudState.status = 'empty';
+                        cloudState.lastError = '';
+                        updateOwnerUI();
+                    }
+                },
+                (err) => {
+                    cloudState.status = 'error';
+                    cloudState.lastError = err?.code === 'permission-denied'
+                        ? 'Akses Firestore ditolak (periksa Rules di Firebase Console).'
+                        : (err?.message || 'Koneksi Firestore gagal.');
+                    updateOwnerUI();
+                }
+            );
+
+            // 2. Listener Real-Time Koleksi Proyek (projects)
+            onSnapshot(
+                collection(db, 'projects'),
+                (snap) => {
+                    cloudState.projectCount = snap.size;
+                    if (!snap.empty) {
+                        projectsList = snap.docs
+                            .map(d => ({ id: d.id, ...d.data() }))
+                            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                        saveProjectsList();
+                        renderProjects();
+                        if (activePageTab === 'proyek-detail' && pendingProjectSlug) {
+                            openProjectBySlugRoute(pendingProjectSlug, { updateHash: false });
+                        }
+                    }
+                    updateOwnerUI();
+                },
+                (err) => {
+                    console.warn('Listener proyek Firestore error:', err);
+                }
+            );
+
+            // 3. Listener Real-Time Koleksi Pesan Masuk (messages)
+            onSnapshot(
+                collection(db, 'messages'),
+                (snap) => {
+                    if (!snap.empty) {
+                        messagesList = snap.docs
+                            .map(d => ({ id: d.id, ...d.data() }))
+                            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+                        saveMessagesList();
+                        updateOwnerUI();
+                        const adminModalOpen = !document.getElementById('admin-modal').classList.contains('hidden');
+                        if (adminModalOpen && currentAdminTab === 'inbox') {
+                            renderAdminTab('inbox');
+                        }
+                    }
+                },
+                (err) => {
+                    console.warn('Listener pesan Firestore error:', err);
+                }
+            );
         }
 
         // -----------------------------------------------------------
@@ -2401,6 +2756,24 @@ M02*`;
             badge.textContent = String(unread);
             badge.classList.toggle('hidden', unread === 0);
 
+            // Lencana Status Koneksi Cloud Firebase pada Bilah Melayang Pemilik
+            const cloudPill = document.getElementById('cloud-status-pill');
+            if (cloudPill) {
+                if (cloudState.status === 'connected') {
+                    cloudPill.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 text-[10px] font-bold';
+                    cloudPill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span><span>Cloud Aktif</span>`;
+                } else if (cloudState.status === 'empty') {
+                    cloudPill.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold';
+                    cloudPill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span><span>Cloud Belum Diisi</span>`;
+                } else if (cloudState.status === 'error') {
+                    cloudPill.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30 text-[10px] font-bold';
+                    cloudPill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span><span>Cek Rules Cloud</span>`;
+                } else {
+                    cloudPill.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold';
+                    cloudPill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span><span>Menghubungkan...</span>`;
+                }
+            }
+
             document.getElementById('visitor-preview-label').textContent = isVisitorPreview ? 'Kembali ke Mode Pemilik' : 'Pratinjau Pengunjung';
         }
 
@@ -2597,7 +2970,19 @@ M02*`;
         function renderProfileAdmin(container) {
             const p = portfolioConfig.profile;
             const stats = portfolioConfig.stats || [];
+            const showCloudUploadBanner = cloudState.status === 'empty';
             container.innerHTML = `
+                ${showCloudUploadBanner ? `
+                    <div class="mb-5 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div class="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                            <strong class="block font-bold mb-0.5">Database Cloud Firebase Masih Kosong</strong>
+                            Klik tombol di samping untuk mengunggah seluruh data editan dari browser ini ke Firebase agar langsung tampil untuk semua pengunjung di perangkat lain.
+                        </div>
+                        <button type="button" id="quick-upload-cloud-btn" class="shrink-0 px-4 py-2 rounded-xl gradient-accent text-white text-xs font-bold shadow-accent">
+                            Unggah Data Browser Ini ke Cloud Firebase
+                        </button>
+                    </div>
+                ` : ''}
                 <form id="admin-profile-form" class="space-y-6">
                     <!-- Pilihan Tema Warna -->
                     <div>
@@ -2695,6 +3080,18 @@ M02*`;
                     </button>
                 </form>
             `;
+
+            container.querySelector('#quick-upload-cloud-btn')?.addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                btn.textContent = 'Mengunggah...';
+                const ok = await syncAllLocalToCloud();
+                if (ok) renderProfileAdmin(container);
+                else {
+                    btn.disabled = false;
+                    btn.textContent = 'Unggah Data Browser Ini ke Cloud Firebase';
+                }
+            });
 
             container.querySelectorAll('[data-pick-theme]').forEach(btn => {
                 btn.addEventListener('click', () => {
@@ -3207,16 +3604,18 @@ M02*`;
                 renderProjectsAdmin(container, b.dataset.editProj);
                 if (window.lucide) lucide.createIcons();
             }));
-            container.querySelectorAll('[data-del-proj]').forEach(b => b.addEventListener('click', () => {
-                projectsList = projectsList.filter(p => p.id !== b.dataset.delProj);
+            container.querySelectorAll('[data-del-proj]').forEach(b => b.addEventListener('click', async () => {
+                const delId = b.dataset.delProj;
+                projectsList = projectsList.filter(p => p.id !== delId);
                 saveProjectsList();
+                await deleteProjectFromCloud(delId);
                 renderProjects();
                 renderProjectsAdmin(container, null);
                 if (window.lucide) lucide.createIcons();
                 showToast('Proyek dihapus.', 'info');
             }));
 
-            container.querySelector('#admin-project-form').addEventListener('submit', (ev) => {
+            container.querySelector('#admin-project-form').addEventListener('submit', async (ev) => {
                 ev.preventDefault();
                 const fd = new FormData(ev.target);
                 const titleVal = fd.get('title').toString().trim();
@@ -3239,6 +3638,7 @@ M02*`;
                 if (editTarget) projectsList = projectsList.map(p => p.id === editTarget.id ? obj : p);
                 else projectsList.unshift(obj);
                 saveProjectsList();
+                await saveProjectToCloud(obj);
                 renderProjects();
                 renderProjectsAdmin(container, null);
                 if (window.lucide) lucide.createIcons();
@@ -3310,8 +3710,10 @@ M02*`;
                 container.innerHTML = `<div class="p-10 text-center text-sm text-slate-500">Belum ada pesan masuk dari pengunjung atau HRD.</div>`;
                 return;
             }
+            const unreadMsgs = messagesList.filter(m => !m.read);
             messagesList.forEach(m => { m.read = true; });
             saveMessagesList();
+            unreadMsgs.forEach(m => saveMessageToCloud({ ...m, read: true }));
             updateOwnerUI();
 
             container.innerHTML = `
@@ -3320,7 +3722,10 @@ M02*`;
                         <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="font-bold text-sm text-slate-900 dark:text-white">${escapeHtml(m.subject)}</div>
-                                <span class="text-[11px] text-slate-400">${new Date(m.createdAt).toLocaleString('id-ID')}</span>
+                                <div class="flex items-center gap-2">
+                                    <span class="text-[11px] text-slate-400">${new Date(m.createdAt).toLocaleString('id-ID')}</span>
+                                    <button type="button" data-del-msg="${escapeHtml(m.id)}" class="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-500 text-[11px] font-semibold hover:bg-rose-500/25">Hapus</button>
+                                </div>
                             </div>
                             <div class="text-xs text-accent font-semibold">${escapeHtml(m.senderName)} (${escapeHtml(m.senderEmail)})</div>
                             <p class="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-line pt-1">${escapeHtml(m.message)}</p>
@@ -3328,10 +3733,36 @@ M02*`;
                     `).join('')}
                 </div>
             `;
+
+            container.querySelectorAll('[data-del-msg]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.dataset.delMsg;
+                    messagesList = messagesList.filter(m => m.id !== id);
+                    saveMessagesList();
+                    await deleteMessageFromCloud(id);
+                    updateOwnerUI();
+                    renderInboxAdmin(container);
+                    showToast('Pesan dihapus.', 'info');
+                });
+            });
         }
 
         function renderSecurityAdmin(container) {
             const cfg = portfolioConfig.otpSettings || DEFAULT_CONFIG.otpSettings;
+            const rulesSnippet = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /portfolio/{docId} {
+      allow read, write: if true;
+    }
+    match /projects/{projectId} {
+      allow read, write: if true;
+    }
+    match /messages/{msgId} {
+      allow read, write: if true;
+    }
+  }
+}`;
             const gasSnippet = `function doPost(e) {
   var data = JSON.parse(e.postData.contents);
   if (data.to !== "${OWNER_OTP_EMAIL}") {
@@ -3345,45 +3776,128 @@ M02*`;
   return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
 }`;
 
+            const statusBadgeHtml = cloudState.status === 'connected'
+                ? `<span class="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[11px] font-bold">Terhubung &amp; Sinkron</span>`
+                : cloudState.status === 'empty'
+                    ? `<span class="px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[11px] font-bold">Terhubung (Cloud Belum Diisi)</span>`
+                    : cloudState.status === 'error'
+                        ? `<span class="px-2.5 py-1 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 text-[11px] font-bold">Error / Cek Rules</span>`
+                        : `<span class="px-2.5 py-1 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 text-[11px] font-bold">Menghubungkan...</span>`;
+
             container.innerHTML = `
-                <form id="admin-security-form" class="space-y-5">
-                    <div class="p-4 rounded-2xl bg-accent-soft border border-accent/20 text-xs text-slate-700 dark:text-slate-200">
-                        Alamat Gmail pemilik terkunci pada <strong class="font-mono text-accent">${OWNER_OTP_EMAIL}</strong>. Pilih layanan pengiriman di bawah agar kode OTP benar-benar terkirim ke kotak masuk Gmail Anda.
-                    </div>
-
-                    <div>
-                        <label class="block text-xs font-semibold mb-1.5">Metode Pengiriman OTP</label>
-                        <select id="otp-provider-select" name="provider" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm ring-accent">
-                            <option value="simulation" ${cfg.provider === 'simulation' ? 'selected' : ''}>Mode Simulasi (Tampil di layar untuk uji coba)</option>
-                            <option value="apps_script" ${cfg.provider === 'apps_script' ? 'selected' : ''}>Google Apps Script (Gratis langsung dari Gmail)</option>
-                            <option value="emailjs" ${cfg.provider === 'emailjs' ? 'selected' : ''}>EmailJS</option>
-                        </select>
-                    </div>
-
-                    <div id="gas-config-box" class="space-y-2.5 p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                        <label class="block text-xs font-semibold">URL Web App Google Apps Script</label>
-                        <input name="appsScriptUrl" type="url" value="${escapeHtml(cfg.appsScriptUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
-                        <div class="flex items-center justify-between pt-2">
-                            <span class="text-[11px] font-semibold text-slate-500">Kode Script untuk script.google.com:</span>
-                            <button type="button" id="copy-gas-code" class="text-xs font-bold text-accent hover:underline">Salin Kode Script</button>
+                <div class="space-y-6">
+                    <!-- Bagian A: Status & Sinkronisasi Firebase Cloud Firestore -->
+                    <div class="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-4">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <h4 class="font-display font-bold text-sm text-slate-900 dark:text-white">Sinkronisasi Cloud Firebase Firestore</h4>
+                                <p class="text-[11px] font-mono text-slate-500 mt-0.5">Project ID: ${escapeHtml(firebaseConfig.projectId)} • Proyek di Cloud: ${cloudState.projectCount}</p>
+                            </div>
+                            ${statusBadgeHtml}
                         </div>
-                        <pre class="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto">${escapeHtml(gasSnippet)}</pre>
+
+                        ${cloudState.lastError ? `
+                            <div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300">
+                                ${escapeHtml(cloudState.lastError)}
+                            </div>
+                        ` : ''}
+
+                        <div class="flex flex-wrap gap-2.5">
+                            <button type="button" id="sync-upload-all-btn" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl gradient-accent text-white text-xs font-bold shadow-accent">
+                                <i data-lucide="cloud-upload" class="w-4 h-4"></i>
+                                Unggah &amp; Sinkronkan Semua Data Lokal ke Firebase
+                            </button>
+                            <button type="button" id="sync-pull-all-btn" class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-accent hover:text-accent">
+                                <i data-lucide="cloud-download" class="w-4 h-4"></i>
+                                Tarik Ulang Data Terbaru dari Firebase
+                            </button>
+                        </div>
+
+                        <div class="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <span class="text-[11px] font-semibold text-slate-500">Panduan Rules (Firebase Console → Firestore Database → Rules → Publish):</span>
+                                <button type="button" id="copy-rules-code" class="text-xs font-bold text-accent hover:underline">Salin Rules</button>
+                            </div>
+                            <pre class="p-3 rounded-xl bg-slate-950 text-cyan-300 text-[11px] font-mono overflow-x-auto">${escapeHtml(rulesSnippet)}</pre>
+                        </div>
                     </div>
 
-                    <div id="emailjs-config-box" class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                        <input name="emailjsServiceId" type="text" value="${escapeHtml(cfg.emailjsServiceId || '')}" placeholder="Service ID" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
-                        <input name="emailjsTemplateId" type="text" value="${escapeHtml(cfg.emailjsTemplateId || '')}" placeholder="Template ID" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
-                        <input name="emailjsPublicKey" type="text" value="${escapeHtml(cfg.emailjsPublicKey || '')}" placeholder="Public Key" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
-                    </div>
+                    <!-- Bagian B: Pengaturan Keamanan OTP Gmail -->
+                    <form id="admin-security-form" class="space-y-5">
+                        <div class="p-4 rounded-2xl bg-accent-soft border border-accent/20 text-xs text-slate-700 dark:text-slate-200">
+                            Alamat Gmail pemilik terkunci pada <strong class="font-mono text-accent">${OWNER_OTP_EMAIL}</strong>. Pilih layanan pengiriman di bawah agar kode OTP benar-benar terkirim ke kotak masuk Gmail Anda.
+                        </div>
 
-                    <button type="submit" class="px-5 py-2.5 rounded-xl gradient-accent text-white text-xs font-bold shadow-accent">
-                        Simpan Pengaturan Keamanan OTP
-                    </button>
-                </form>
+                        <div>
+                            <label class="block text-xs font-semibold mb-1.5">Metode Pengiriman OTP</label>
+                            <select id="otp-provider-select" name="provider" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm ring-accent">
+                                <option value="simulation" ${cfg.provider === 'simulation' ? 'selected' : ''}>Mode Simulasi (Tampil di layar untuk uji coba)</option>
+                                <option value="apps_script" ${cfg.provider === 'apps_script' ? 'selected' : ''}>Google Apps Script (Gratis langsung dari Gmail)</option>
+                                <option value="emailjs" ${cfg.provider === 'emailjs' ? 'selected' : ''}>EmailJS</option>
+                            </select>
+                        </div>
+
+                        <div id="gas-config-box" class="space-y-2.5 p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                            <label class="block text-xs font-semibold">URL Web App Google Apps Script</label>
+                            <input name="appsScriptUrl" type="url" value="${escapeHtml(cfg.appsScriptUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
+                            <div class="flex items-center justify-between pt-2">
+                                <span class="text-[11px] font-semibold text-slate-500">Kode Script untuk script.google.com:</span>
+                                <button type="button" id="copy-gas-code" class="text-xs font-bold text-accent hover:underline">Salin Kode Script</button>
+                            </div>
+                            <pre class="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto">${escapeHtml(gasSnippet)}</pre>
+                        </div>
+
+                        <div id="emailjs-config-box" class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                            <input name="emailjsServiceId" type="text" value="${escapeHtml(cfg.emailjsServiceId || '')}" placeholder="Service ID" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
+                            <input name="emailjsTemplateId" type="text" value="${escapeHtml(cfg.emailjsTemplateId || '')}" placeholder="Template ID" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
+                            <input name="emailjsPublicKey" type="text" value="${escapeHtml(cfg.emailjsPublicKey || '')}" placeholder="Public Key" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-2.5">
+                            <button type="submit" class="px-5 py-2.5 rounded-xl gradient-accent text-white text-xs font-bold shadow-accent">
+                                Simpan Pengaturan Keamanan OTP
+                            </button>
+                            <button type="button" id="test-send-otp-btn" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold hover:text-accent">
+                                Uji Kirim OTP ke Gmail
+                            </button>
+                        </div>
+                    </form>
+                </div>
             `;
+
+            container.querySelector('#sync-upload-all-btn').addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                await syncAllLocalToCloud();
+                renderSecurityAdmin(container);
+                if (window.lucide) lucide.createIcons();
+            });
+
+            container.querySelector('#sync-pull-all-btn').addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                await pullAllFromCloud();
+                renderSecurityAdmin(container);
+                if (window.lucide) lucide.createIcons();
+            });
+
+            container.querySelector('#copy-rules-code').addEventListener('click', () => {
+                if (copyTextToClipboard(rulesSnippet)) showToast('Firestore Rules berhasil disalin!');
+            });
 
             container.querySelector('#copy-gas-code').addEventListener('click', () => {
                 if (copyTextToClipboard(gasSnippet)) showToast('Kode Google Apps Script disalin!');
+            });
+
+            container.querySelector('#test-send-otp-btn').addEventListener('click', async () => {
+                const testCode = generateSixDigitOtp();
+                try {
+                    const res = await dispatchOtpEmail(testCode);
+                    if (res.simulated) showToast(`Mode Simulasi aktif. Kode uji: ${testCode}`, 'info');
+                    else showToast(`Kode uji OTP berhasil dikirim ke ${OWNER_OTP_EMAIL}!`);
+                } catch (err) {
+                    showToast(`Gagal mengirim uji OTP: ${err.message}`, 'error');
+                }
             });
 
             container.querySelector('#admin-security-form').addEventListener('submit', (ev) => {
@@ -3397,7 +3911,7 @@ M02*`;
                     emailjsPublicKey: fd.get('emailjsPublicKey').toString().trim()
                 };
                 savePortfolioConfig();
-                showToast('Pengaturan OTP berhasil disimpan!');
+                showToast('Pengaturan OTP berhasil disimpan ke lokal & Firebase!');
             });
         }
 
@@ -3418,10 +3932,10 @@ M02*`;
             });
 
             // Formulir Kontak
-            document.getElementById('contact-message-form').addEventListener('submit', (ev) => {
+            document.getElementById('contact-message-form').addEventListener('submit', async (ev) => {
                 ev.preventDefault();
                 const fd = new FormData(ev.target);
-                messagesList.unshift({
+                const newMsg = {
                     id: `msg-${Date.now()}`,
                     senderName: fd.get('senderName').toString().trim(),
                     senderEmail: fd.get('senderEmail').toString().trim(),
@@ -3429,8 +3943,10 @@ M02*`;
                     message: fd.get('message').toString().trim(),
                     read: false,
                     createdAt: Date.now()
-                });
+                };
+                messagesList.unshift(newMsg);
                 saveMessagesList();
+                await saveMessageToCloud(newMsg);
                 updateOwnerUI();
                 ev.target.reset();
                 showToast('Terima kasih! Pesan Anda berhasil dikirim.');
@@ -3534,6 +4050,7 @@ M02*`;
             restoreOwnerOtpSession();
             bindEvents();
             renderAll();
+            initCloudRealtimeSync();
 
             const initialRoute = parseRouteFromLocation();
             if (initialRoute.tab === 'proyek-detail' && initialRoute.slug) {
